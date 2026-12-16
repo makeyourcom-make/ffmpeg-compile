@@ -656,6 +656,35 @@ def transform_clip():
         return jsonify({"error": str(e)[:500]}), 500
 
 
+@app.route("/cover", methods=["POST"])
+@require_api_key
+def cover_image():
+    """
+    POST /cover — couverture tirée de la vidéo (meilleure image + titre court).
+    JSON: { video_url, key, niche?, handle?, gemini_key?, title?, lang?, context?, style? }
+    Retourne { url, key, title, style, frame }.
+    """
+    import cover as cv
+    data = request.json or {}
+    for k in ("video_url", "key"):
+        if not data.get(k):
+            return jsonify({"error": f"Missing '{k}'"}), 400
+    if not WORKER_UPLOAD_SECRET:
+        return jsonify({"error": "Server misconfigured: WORKER_UPLOAD_SECRET not set"}), 500
+    try:
+        result = cv.cover(
+            data["video_url"], data["key"], niche=data.get("niche", "car"), handle=data.get("handle", ""),
+            gemini_key=data.get("gemini_key", ""), title=data.get("title") or "", lang=data.get("lang", "en"),
+            context=data.get("context", ""), style=data.get("style") or 0,
+            upload_url=WORKER_UPLOAD_URL, upload_secret=WORKER_UPLOAD_SECRET,
+        )
+        logger.info(f"[cover] {data['key']} ok — {result.get('title')}")
+        return jsonify(result)
+    except Exception as e:
+        logger.exception("[cover] failed")
+        return jsonify({"error": str(e)[:500]}), 500
+
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port, debug=False)
