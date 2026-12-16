@@ -10,7 +10,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py transform.py cover.py ./
+COPY app.py transform.py cover.py story.py ./
 
 # Use gunicorn with generous timeout — background threads handle long jobs,
 # but the worker must stay alive while threads run.

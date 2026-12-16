@@ -685,6 +685,31 @@ def cover_image():
         return jsonify({"error": str(e)[:500]}), 500
 
 
+@app.route("/story", methods=["POST"])
+@require_api_key
+def story_video():
+    """
+    POST /story — story qui annonce un Reel (extrait encadré + patch "NEW REEL").
+    JSON: { video_url, key, lang?, seconds? }. Retourne { url, key, duration, size_mb }.
+    """
+    import story as st
+    data = request.json or {}
+    for k in ("video_url", "key"):
+        if not data.get(k):
+            return jsonify({"error": f"Missing '{k}'"}), 400
+    if not WORKER_UPLOAD_SECRET:
+        return jsonify({"error": "Server misconfigured: WORKER_UPLOAD_SECRET not set"}), 500
+    try:
+        result = st.story(data["video_url"], data["key"], lang=data.get("lang", "en"),
+                          seconds=data.get("seconds") or 7,
+                          upload_url=WORKER_UPLOAD_URL, upload_secret=WORKER_UPLOAD_SECRET)
+        logger.info(f"[story] {data['key']} ok — {result['duration']}s")
+        return jsonify(result)
+    except Exception as e:
+        logger.exception("[story] failed")
+        return jsonify({"error": str(e)[:500]}), 500
+
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port, debug=False)
