@@ -64,6 +64,8 @@ def _ask(parts, key):
 
 def _usable(clip, audio, key):
     """Vrai moteur net sans musique, pas de gros texte, voiture visible assez longtemps hors des passages où l'on parle."""
+    if min(clip["w"], clip["h"] * 9 / 16) < 600:       # plein écran vertical : trop flou en dessous
+        return "définition"
     h = _ask([{"text": HEAR}, _b64(audio, "audio/mp3")], key)
     voice = [(float(v[0]), float(v[1])) for v in h.get("voice_at") or [] if isinstance(v, list) and len(v) == 2]
     if float(h.get("engine", 0)) < 7 or float(h.get("music", 10)) > 3:
