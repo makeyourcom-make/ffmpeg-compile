@@ -16,6 +16,7 @@ import transform as tf
 W, H = 1080, 1920
 CW, CH, CY = 720, 1280, 320          # cadre de l'extrait
 CX = (W - CW) // 2
+EDGE = 8
 YELLOW, INK = (255, 214, 10), (14, 14, 16)
 TEXTS = {"en": ("NEW REEL", "WATCH IT ON OUR PROFILE"), "fr": ("NOUVEAU REEL", "À VOIR SUR NOTRE PROFIL")}
 
@@ -42,15 +43,20 @@ def _pill(text, fs, fill, ink, pad, icon, angle=0):
 def render(src, out, tmp, lang="en", seconds=7):
     badge_txt, cta_txt = TEXTS.get(lang, TEXTS["en"])
     dur = min(tf._duration(src), float(seconds))
-    badge, cta, mask, edge = (os.path.join(tmp, n) for n in ("badge.png", "cta.png", "mask.png", "edge.png"))
+    badge, frame = os.path.join(tmp, "badge.png"), os.path.join(tmp, "frame.png")
     _pill(badge_txt, 84, YELLOW, INK, 44, True, angle=4).save(badge)
-    _pill(cta_txt, 42, (255, 255, 255), INK, 40, False).save(cta)
-    m = Image.new("L", (CW * 2, CH * 2), 0)
-    ImageDraw.Draw(m).rounded_rectangle((0, 0, CW * 2 - 1, CH * 2 - 1), radius=88, fill=255)
-    m.resize((CW, CH), Image.LANCZOS).save(mask)
-    e = Image.new("RGBA", ((CW + 12) * 2, (CH + 12) * 2), (0, 0, 0, 0))
-    ImageDraw.Draw(e).rounded_rectangle((0, 0, e.width - 1, e.height - 1), radius=100, fill=(255, 255, 255, 255))
-    e.resize((CW + 12, CH + 12), Image.LANCZOS).save(edge)
+    # calque posé sur l'extrait : liseré + invitation (aucun masque à calculer par ffmpeg)
+    x0, y0 = CX - EDGE, CY - EDGE
+    fw, fh = CW + 2 * EDGE, CH + 2 * EDGE
+    ring = Image.new("L", (fw * 2, fh * 2), 0)
+    d = ImageDraw.Draw(ring)
+    d.rounded_rectangle((0, 0, fw * 2 - 1, fh * 2 - 1), radius=0, fill=255)
+    d.rounded_rectangle((EDGE * 2, EDGE * 2, fw * 2 - 1 - EDGE * 2, fh * 2 - 1 - EDGE * 2), radius=0, fill=0)
+    layer = Image.new("RGBA", (W, fh + 60), (0, 0, 0, 0))
+    layer.paste(Image.new("RGBA", (fw, fh), (255, 255, 255, 255)), (x0, 0), ring.resize((fw, fh), Image.LANCZOS))
+    cta = _pill(cta_txt, 42, (255, 255, 255), INK, 40, False)
+    layer.alpha_composite(cta, ((W - cta.width) // 2, fh - 58))
+    layer.save(frame)
 
     has_audio = bool(tf._run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
                               "stream=codec_type", "-of", "csv=p=0", src], 30).stdout.strip())
@@ -59,20 +65,16 @@ def render(src, out, tmp, lang="en", seconds=7):
         # fond : flou calculé en petit pour ménager la mémoire
         "[a]scale=180:320:force_original_aspect_ratio=increase,crop=180:320,boxblur=8:2,"
         f"eq=brightness=-0.18,scale={W}:{H}:flags=bicubic[bg];"
-        f"[b]scale={CW}:{CH}:force_original_aspect_ratio=increase,crop={CW}:{CH},format=yuva420p[v];"
-        "[1:v]format=gray[m];[v][m]alphamerge[card];"
-        f"[bg][2:v]overlay={CX - 6}:{CY - 6}[x0];[x0][card]overlay={CX}:{CY}[x1];"
-        "[x1][3:v]overlay=x=(W-w)/2:y='262+9*sin(2*PI*t/1.4)':eval=frame[x2];"
-        f"[x2][4:v]overlay=x=(W-w)/2:y='{CY + CH - 52}-6*sin(2*PI*t/1.4)':eval=frame,format=yuv420p[out]"
+        f"[b]scale={CW}:{CH}:force_original_aspect_ratio=increase,crop={CW}:{CH}[card];"
+        f"[bg][card]overlay={CX}:{CY}[x1];[x1][1:v]overlay=0:{y0}[x2];"
+        "[x2][2:v]overlay=x=(W-w)/2:y='262+9*sin(2*PI*t/1.4)':eval=frame,format=yuv420p[out]"
     )
-    cmd = ["ffmpeg", "-y", "-v", "error", "-i", src]
-    for p in (mask, edge, badge, cta):
-        cmd += ["-loop", "1", "-framerate", "30", "-i", p]
+    cmd = ["ffmpeg", "-y", "-v", "error", "-i", src, "-i", frame, "-i", badge]
     if not has_audio:
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
-    cmd += ["-filter_complex", fc, "-map", "[out]", "-map", "0:a:0" if has_audio else "5:a",
+    cmd += ["-filter_complex", fc, "-map", "[out]", "-map", "0:a:0" if has_audio else "3:a",
             "-t", f"{dur:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-            "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-movflags", "+faststart", "-threads", "2", out]
+            "-x264-params", "ref=1:bframes=0:rc-lookahead=10", "-filter_threads", "1", "-filter_complex_threads", "1", "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-movflags", "+faststart", "-threads", "2", out]
     tf._run(cmd, 600)
     return dur
 
