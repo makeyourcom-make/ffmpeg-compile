@@ -710,6 +710,33 @@ def story_video():
         return jsonify({"error": str(e)[:500]}), 500
 
 
+@app.route("/montage", methods=["POST"])
+@require_api_key
+def montage_clips():
+    """
+    POST /montage — duel de deux clips, plans courts calés sur le moteur, vrai son, presque pas de texte.
+    JSON: { files: [{id, name}] (OneDrive, 2 à 5), gemini_key, key, source_key }.
+    Retourne { url, source_url, used_ids, hook, caption, title, duration, shots, ... }.
+    """
+    import montage as mo
+    data = request.json or {}
+    for k in ("files", "gemini_key", "key", "source_key"):
+        if not data.get(k):
+            return jsonify({"error": f"Missing '{k}'"}), 400
+    if len(data["files"]) < 2:
+        return jsonify({"error": "Il faut au moins deux clips"}), 400
+    if not WORKER_UPLOAD_SECRET:
+        return jsonify({"error": "Server misconfigured: WORKER_UPLOAD_SECRET not set"}), 500
+    try:
+        result = mo.montage(data["files"], data["gemini_key"], data["key"], data["source_key"],
+                            _get_onedrive_token(), WORKER_UPLOAD_URL, WORKER_UPLOAD_SECRET)
+        logger.info(f"[montage] {data['key']} ok — {result.get('hook')} / {result.get('used')}")
+        return jsonify(result)
+    except Exception as e:
+        logger.exception("[montage] failed")
+        return jsonify({"error": str(e)[:500]}), 500
+
+
 @app.route("/listen", methods=["POST"])
 @require_api_key
 def listen_clip():
