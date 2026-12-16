@@ -32,7 +32,8 @@ GEMINI_MODEL = os.environ.get("GEMINI_TEXT_MODEL", "gemini-3.5-flash")
 VOICES = {"en": "en-US-BrianMultilingualNeural", "fr": "fr-FR-RemyMultilingualNeural"}
 
 PROMPT = """You are the editor of a {niche_desc} short-video media account ({handle}) on TikTok/Instagram.
-You see 3 frames of a short clip (original caption: "{context}").
+You see 3 frames of a short clip and, when available, hear its soundtrack (original caption: "{context}").
+SOUND RULE: viewers hear exactly this soundtrack. Mention or ask about the engine/exhaust sound ONLY if a real engine is clearly heard and not covered by music. Otherwise never refer to sound: talk about looks, specs or history.
 Write, in {lang_name}:
 1. "hook": an on-screen hook, max 6 words, uppercase, punchy, no emoji, no hashtags, no quotes.
 2. "voiceover": 1-2 spoken sentences (max 28 words) that add real value: a fact, an identification, a story or a strong opinion — never describe the obvious. Must be true or clearly framed as a guess ("looks like"). No hashtags.
@@ -40,6 +41,9 @@ Write, in {lang_name}:
 4. "title": 3-5 words title case.
 5. "overlay": true or false. Set true ONLY if the source video already has large text/captions burned into the CENTER of the frames (meme-style). Set false for clean gameplay or footage with no central text.
 Return STRICT JSON with these keys."""
+
+LISTEN_PROMPT = """Listen to the audio of a short car video. Return STRICT JSON:
+{"engine": 0-10 how clearly a real engine/exhaust sound is heard, "music": 0-10 how dominant music is, "speech": 0-10 how dominant speech is}"""
 
 NICHE_DESC = {
     "car": "car culture (supercars, muscle cars, JDM, engines)",
@@ -71,13 +75,49 @@ def _frames(video, tmp, dur):
     return out
 
 
-def _gemini(frames, niche, handle, context, lang, key):
+def _audio(video, tmp):
+    """Bande son en mp3 léger pour Gemini ; None si la vidéo est muette."""
+    p = os.path.join(tmp, "audio.mp3")
+    try:
+        _run(["ffmpeg", "-y", "-v", "error", "-i", video, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", p], 60)
+        return p if os.path.getsize(p) > 1000 else None
+    except Exception:
+        return None
+
+
+def listen(video_url, key):
+    """Ce qu'on entend vraiment dans une vidéo -> { engine, music, speech } de 0 à 10."""
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "src.mp4")
+        r = http_requests.get(video_url, timeout=90, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+        r.raise_for_status()
+        with open(src, "wb") as f:
+            f.write(r.content)
+        audio = _audio(src, tmp)
+        if not audio:
+            return {"engine": 0, "music": 0, "speech": 0}
+        data = base64.b64encode(open(audio, "rb").read()).decode()
+    r = http_requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+        headers={"x-goog-api-key": key}, timeout=90,
+        json={"contents": [{"parts": [{"text": LISTEN_PROMPT},
+                                      {"inline_data": {"mime_type": "audio/mp3", "data": data}}]}],
+              "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}})
+    r.raise_for_status()
+    d = json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"])
+    return {k: float(d[k]) for k in ("engine", "music", "speech")}
+
+
+def _gemini(frames, niche, handle, context, lang, key, audio=None):
     parts = [{"text": PROMPT.format(niche_desc=NICHE_DESC.get(niche, niche), handle=handle,
                                      context=(context or "")[:200].replace('"', "'"),
                                      lang_name="French" if lang == "fr" else "English")}]
     for f in frames:
         parts.append({"inline_data": {"mime_type": "image/jpeg",
                                       "data": base64.b64encode(open(f, "rb").read()).decode()}})
+    if audio:
+        parts.append({"inline_data": {"mime_type": "audio/mp3",
+                                      "data": base64.b64encode(open(audio, "rb").read()).decode()}})
     body = {"contents": [{"parts": parts}],
             "generationConfig": {"temperature": 0.9, "responseMimeType": "application/json"}}
     r = http_requests.post(
@@ -200,7 +240,7 @@ def transform(video_url, niche, handle, gemini_key, r2_key, lang="en", voice=Non
                     f.write(chunk)
         dur = _duration(src)
         frames = _frames(src, tmp, dur)
-        meta = _gemini(frames, niche, handle, context, lang, gemini_key)
+        meta = _gemini(frames, niche, handle, context, lang, gemini_key, _audio(src, tmp))
 
         vo = os.path.join(tmp, "vo.mp3")
         sents = _tts(meta["voiceover"], voice, vo, lang=lang, key=gemini_key)

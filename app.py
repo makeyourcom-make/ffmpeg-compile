@@ -710,6 +710,23 @@ def story_video():
         return jsonify({"error": str(e)[:500]}), 500
 
 
+@app.route("/listen", methods=["POST"])
+@require_api_key
+def listen_clip():
+    """POST /listen { video_url, gemini_key } -> { engine, music, speech } de 0 à 10 (ce qu'on entend vraiment)."""
+    import transform as tf
+    data = request.json or {}
+    for k in ("video_url", "gemini_key"):
+        if not data.get(k):
+            return jsonify({"error": f"Missing '{k}'"}), 400
+    try:
+        return jsonify(tf.listen(data["video_url"], data["gemini_key"]))
+    except Exception as e:
+        # le message peut contenir l'adresse appelée : on ne renvoie que le type
+        logger.warning(f"[listen] {type(e).__name__}")
+        return jsonify({"error": type(e).__name__}), 500
+
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port, debug=False)
