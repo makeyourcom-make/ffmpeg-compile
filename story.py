@@ -54,7 +54,7 @@ def render(src, out, tmp, lang="en", seconds=7):
     d.rounded_rectangle((EDGE * 2, EDGE * 2, fw * 2 - 1 - EDGE * 2, fh * 2 - 1 - EDGE * 2), radius=0, fill=0)
     layer = Image.new("RGBA", (W, fh + 60), (0, 0, 0, 0))
     layer.paste(Image.new("RGBA", (fw, fh), (255, 255, 255, 255)), (x0, 0), ring.resize((fw, fh), Image.LANCZOS))
-    cta = _pill(cta_txt, 42, (255, 255, 255), INK, 40, False)
+    cta = _pill(cta_txt, 36, (255, 255, 255), INK, 40, False)
     layer.alpha_composite(cta, ((W - cta.width) // 2, fh - 58))
     layer.save(frame)
 
