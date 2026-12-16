@@ -715,7 +715,7 @@ def story_video():
 def montage_clips():
     """
     POST /montage — duel de deux clips, plans courts calés sur le moteur, vrai son, presque pas de texte.
-    JSON: { files: [{id, name}] (OneDrive, 2 à 5), gemini_key, key, source_key }.
+    JSON: { files: [{id, name}] (OneDrive, 2 à 8), gemini_key, key, source_key }.
     Retourne { url, source_url, used_ids, hook, caption, title, duration, shots, ... }.
     """
     import montage as mo

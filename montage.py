@@ -2,7 +2,7 @@
 Montage rythmé de deux clips (style des comptes d'inspiration) : plans courts calés sur le moteur,
 recadrages autour de la voiture, titre bref, vrai son de chaque clip, ni musique ajoutée ni sous-titres.
 
-POST /montage { files: [{id, name}], gemini_key, key, source_key } (jusqu'à 5 candidats OneDrive)
+POST /montage { files: [{id, name}], gemini_key, key, source_key } (jusqu'à 8 candidats OneDrive)
  -> { url, key, source_url, used_ids, hook, caption, title, duration, shots }
 Un plan = un encodage ; l'assemblage final est une simple copie (mémoire et processeur limités sur Render).
 """
@@ -40,6 +40,13 @@ Return STRICT JSON:
 "sure" is true only if badge, shape or well-known design make model AND engine certain. If not sure for both cars, the hook,
 caption and title must not name any model or engine. Never invent facts."""
 
+HEAR = """Listen carefully to this short car video soundtrack. Return STRICT JSON, one object:
+{"voice_at": [[start, end], ...] seconds where someone clearly talks, shouts or sings near the microphone (ignore faint bystanders; [] if none),
+"engine": 0-10 how loud and clear a real engine/exhaust is, "music": 0-10 how present music is}"""
+SEE = """These are 4 frames of ONE car clip. Return STRICT JSON, one single object for the whole clip:
+{"big_text": true if large text, a ranking or captions are burned into the picture (ignore plates, signs, badges, tiny watermarks)}"""
+MAX_FILES, ENOUGH = 8, 3               # clips examinés au plus ; on s'arrête dès que 3 conviennent
+
 BOX = """These images are consecutive frames of one clip. For EVERY image give the bounding box of the main car as
 [ymin, xmin, ymax, xmax] on a 0-1000 scale, or null if the car is tiny, cut off, or partly hidden
 behind a pole, a person or another vehicle. Return STRICT JSON: a list of exactly {n} entries."""
@@ -53,6 +60,29 @@ def _ask(parts, key):
     if not r.ok:
         raise RuntimeError(f"Gemini {r.status_code}")
     return json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"])
+
+
+def _usable(clip, audio, key):
+    """Vrai moteur net sans musique, pas de gros texte, voiture visible assez longtemps hors des passages où l'on parle."""
+    h = _ask([{"text": HEAR}, _b64(audio, "audio/mp3")], key)
+    voice = [(float(v[0]), float(v[1])) for v in h.get("voice_at") or [] if isinstance(v, list) and len(v) == 2]
+    if float(h.get("engine", 0)) < 7 or float(h.get("music", 10)) > 3:
+        return "son"
+    if sum(max(0, b - a) for a, b in voice) > .4 * clip["dur"]:
+        return "voix"
+    v = _ask([{"text": SEE}] + [_b64(f, "image/jpeg") for f in _four(clip)], key)
+    if isinstance(v, list):
+        v = {"big_text": any(x.get("big_text") is not False for x in v)}
+    if v.get("big_text") is not False:
+        return "texte"
+    clip["boxes"] = _boxes(clip, key)
+    clip["voice"] = [(a - .3, b + .3) for a, b in voice]
+    return None if _windows(clip, [2.2, .8, .7, .7]) else "voiture peu visible"
+
+
+def _four(clip):
+    fr = clip["frames"]
+    return [fr[int((len(fr) - 1) * q)] for q in (.05, .35, .65, .95)]
 
 
 def _b64(path, mime):
@@ -117,7 +147,7 @@ def _windows(clip, lengths):
         d, best = lengths[k], None
         for s in range(0, int((clip["dur"] - d - .1) * 10) + 1):
             t = s / 10
-            if any(t < b and a < t + d for a, b in used):
+            if any(t < b and a < t + d for a, b in used + clip.get("voice", [])):
                 continue
             if not (_box_at(clip, t + .1) and _box_at(clip, t + d / 2)):
                 continue
@@ -233,25 +263,30 @@ def render(plan, clips, hook, labels, tmp, out):
 
 
 def build(srcs, gemini_key, tmp, out):
-    """srcs : chemins locaux. Retourne les métadonnées ; pick = index des clips utilisés."""
+    """srcs : chemins locaux, ou fonctions qui téléchargent et rendent le chemin. Retourne les métadonnées ; pick = index des clips utilisés."""
     clips, parts = {}, []
-    for i, s in enumerate(srcs):
+    for i, s in enumerate(srcs[:MAX_FILES]):
+        if len(clips) >= ENOUGH:
+            break
         try:
-            c = _prepare(s, tmp, i)
+            s = s() if callable(s) else s
             audio_dir = os.path.join(tmp, f"a{i}")
             os.makedirs(audio_dir)
             audio = tf._audio(s, audio_dir)
-            if not audio:
+            c = _prepare(s, tmp, i)
+            why = _usable(c, audio, gemini_key) if audio else "muet"
+            if why:
+                tf.logger.info(f"[montage] clip {i} écarté : {why}")
+                os.remove(s) if s.startswith(tmp) else None
                 continue
         except Exception as e:
             tf.logger.warning(f"[montage] clip {i} écarté : {str(e)[:120]}")
             continue
         c["src"] = s
         clips[i] = c
-        fr = c["frames"]
-        parts += [{"text": f"CLIP {i}"}] + [_b64(fr[int((len(fr) - 1) * q)], "image/jpeg") for q in (.05, .35, .65, .95)] + [_b64(audio, "audio/mp3")]
-    if not clips:
-        raise RuntimeError("aucun clip exploitable")
+        parts += [{"text": f"CLIP {i}"}] + [_b64(f, "image/jpeg") for f in _four(c)] + [_b64(audio, "audio/mp3")]
+    if len(clips) < 2:
+        raise RuntimeError("moins de deux clips avec un vrai son moteur")
     m = _ask([{"text": PICK.format(n=len(clips))}] + parts, gemini_key)
     usable = [i for i in m.get("usable", []) if i in clips]
     pick = [i for i in dict.fromkeys(m.get("pick", [])) if i in usable][:2]
@@ -260,8 +295,6 @@ def build(srcs, gemini_key, tmp, out):
     for k in ("hook", "caption", "title"):
         if not isinstance(m.get(k), str) or not m[k].strip():
             raise RuntimeError(f"Gemini: {k} manquant")
-    for i in pick:
-        clips[i]["boxes"] = _boxes(clips[i], gemini_key)
     cars = [c if isinstance(c, dict) else {} for c in (m.get("cars") or [])][:2]
     sure = len(cars) == 2 and all(c.get("sure") is True and c.get("name") for c in cars)
     info = dict(zip(pick, cars)) if sure else {}
@@ -271,6 +304,8 @@ def build(srcs, gemini_key, tmp, out):
               for n, i in zip("AB", order) if i in info}
     plan = _plan(ab["A"], ab["B"])
     hook = re.sub(r"[\"'#*]", "", m["hook"]).strip().upper()[:32]
+    if not hook.endswith("?") and re.match(r"(WHICH|WHO|WHAT)\b|.*\bOR\b", hook):
+        hook += "?"
     dur = render(plan, ab, hook, labels, tmp, out)
     return {"pick": order, "hook": hook, "caption": m["caption"].strip()[:300], "title": m["title"].strip()[:60],
             "labels": labels, "duration": round(dur, 1), "shots": len(plan), "plan": [(n, round(s, 1), d, c) for n, s, d, c in plan]}
@@ -286,26 +321,22 @@ def _put(path, key, url, secret):
 
 def montage(files, gemini_key, key, source_key, token, upload_url, upload_secret):
     with tempfile.TemporaryDirectory() as tmp:
-        srcs, kept = [], []
-        for i, f in enumerate(files[:5]):
-            p = os.path.join(tmp, f"src{i}.mp4")
-            try:
+        def fetch(i, f):
+            def go():
+                p = os.path.join(tmp, f"src{i}.mp4")
                 with http_requests.get(f"https://graph.microsoft.com/v1.0/me/drive/items/{f['id']}/content",
                                        headers={"Authorization": f"Bearer {token}"}, stream=True, timeout=120) as r:
                     r.raise_for_status()
                     with open(p, "wb") as o:
                         for chunk in r.iter_content(65536):
                             o.write(chunk)
-            except Exception as e:
-                tf.logger.warning(f"[montage] téléchargement {i} : {type(e).__name__}")
-                continue
-            srcs.append(p)
-            kept.append(f)
+                return p
+            return go
         out = os.path.join(tmp, "out.mp4")
-        m = build(srcs, gemini_key, tmp, out)
+        m = build([fetch(i, f) for i, f in enumerate(files)], gemini_key, tmp, out)
         pick = m.pop("pick")
-        m["source_url"] = _put(srcs[pick[0]], source_key, upload_url, upload_secret)   # clip sans texte, pour la couverture
+        m["source_url"] = _put(os.path.join(tmp, f"src{pick[0]}.mp4"), source_key, upload_url, upload_secret)   # clip sans texte, pour la couverture
         m["url"] = _put(out, key, upload_url, upload_secret)
-        m.update(key=key, used_ids=[kept[i]["id"] for i in pick], used=[kept[i].get("name", "") for i in pick],
+        m.update(key=key, used_ids=[files[i]["id"] for i in pick], used=[files[i].get("name", "") for i in pick],
                  size_mb=round(os.path.getsize(out) / 1e6, 1))
         return m
