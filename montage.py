@@ -354,6 +354,23 @@ def _put(path, key, url, secret):
     return r.json()["url"]
 
 
+def qualify(video_url, gemini_key):
+    """Le clip convient-il à un duel ? Mêmes contrôles que le montage du soir -> { ok, why }."""
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "src.mp4")
+        with http_requests.get(video_url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}, stream=True, timeout=90) as r:
+            r.raise_for_status()
+            with open(src, "wb") as o:
+                for chunk in r.iter_content(65536):
+                    o.write(chunk)
+        audio = tf._audio(src, tmp)
+        if not audio:
+            return {"ok": False, "why": "muet"}
+        clip = _prepare(src, tmp, 0)
+        why = _usable(clip, audio, gemini_key)
+        return {"ok": not why, "why": why or "", "passage": list(clip.get("solo") or [])[:2]}
+
+
 def montage(files, gemini_key, key, source_key, token, upload_url, upload_secret):
     with tempfile.TemporaryDirectory() as tmp:
         def fetch(i, f):

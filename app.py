@@ -737,6 +737,22 @@ def montage_clips():
         return jsonify({"error": str(e)[:500]}), 500
 
 
+@app.route("/qualify", methods=["POST"])
+@require_api_key
+def qualify_clip():
+    """POST /qualify { video_url, gemini_key } -> { ok, why, passage } : le clip peut-il servir à un duel de moteurs ?"""
+    import montage as mo
+    data = request.json or {}
+    for k in ("video_url", "gemini_key"):
+        if not data.get(k):
+            return jsonify({"error": f"Missing '{k}'"}), 400
+    try:
+        return jsonify(mo.qualify(data["video_url"], data["gemini_key"]))
+    except Exception as e:
+        logger.warning(f"[qualify] {type(e).__name__}")   # pas le message : il peut contenir une adresse
+        return jsonify({"ok": False, "why": type(e).__name__})
+
+
 @app.route("/listen", methods=["POST"])
 @require_api_key
 def listen_clip():
