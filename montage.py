@@ -1,6 +1,6 @@
 """
-Montage rythmé de deux clips (style des comptes d'inspiration) : plans courts calés sur le moteur,
-recadrages autour de la voiture, titre bref, vrai son de chaque clip, ni musique ajoutée ni sous-titres.
+Duel de deux moteurs : chaque voiture joue un passage CONTINU de 5 à 8 s, son jamais coupé. Seule l'image change
+de cadrage, en restant synchronisée. Titre bref, vrai son de chaque clip, ni musique ajoutée ni sous-titres.
 
 POST /montage { files: [{id, name}], gemini_key, key, source_key } (jusqu'à 8 candidats OneDrive)
  -> { url, key, source_url, used_ids, hook, caption, title, duration, shots }
@@ -23,9 +23,8 @@ import transform as tf
 W, H, FPS = 1080, 1920, 30
 MAX_SRC = 16.0                       # secondes regardées par clip
 STEP = 0.5                           # une image analysée toutes les 0,5 s
-# (clip, durée, cadrage) : A = clip principal, B = second
-DUO = [("A", .9, "left"), ("A", 1.1, "wide"), ("B", .7, "left"), ("B", .8, "wide"), ("A", .9, "right"),
-       ("A", .8, "mid"), ("B", .7, "right"), ("A", .85, "wide"), ("A", .9, "left"), ("B", 2.2, "mid")]
+SOLO_MIN, SOLO_MAX = 5.0, 8.0         # durée du passage moteur de chaque voiture
+MODES = ("wide", "left", "wide", "right", "mid")
 
 PICK = """You edit a car-culture short-video account. Below are {n} short clips (index, 4 frames, soundtrack).
 Pick the TWO best clips for a fast "engine vs engine" edit that uses only their real sound.
@@ -43,6 +42,9 @@ caption and title must not name any model or engine. Never invent facts."""
 HEAR = """Listen carefully to this short car video soundtrack. Return STRICT JSON, one object:
 {"voice_at": [[start, end], ...] seconds where someone clearly talks, shouts or sings near the microphone (ignore faint bystanders; [] if none),
 "engine": 0-10 how loud and clear a real engine/exhaust is, "music": 0-10 how present music is}"""
+PASSAGE = """Listen to this short passage, meant to showcase one car's engine. Return STRICT JSON, one object:
+{"human": 0-10 how noticeable human voices are (talking, shouting, cheering, whooping, laughing),
+"engine": 0-10 how loud, clear and enjoyable the engine/exhaust is}"""
 SEE = """These are 4 frames of ONE car clip. Return STRICT JSON, one single object for the whole clip:
 {"big_text": true if large text, a ranking or captions are burned into the picture (ignore plates, signs, badges, tiny watermarks)}"""
 MAX_FILES, ENOUGH = 8, 3               # clips examinés au plus ; on s'arrête dès que 3 conviennent
@@ -79,7 +81,15 @@ def _usable(clip, audio, key):
         return "texte"
     clip["boxes"] = _boxes(clip, key)
     clip["voice"] = [(a - .3, b + .3) for a, b in voice]
-    return None if _windows(clip, [2.2, .8, .7, .7]) else "voiture peu visible"
+    clip["solo"] = _solo(clip)
+    if not clip["solo"]:
+        return "pas de long passage moteur avec la voiture visible"
+    t, d, _ = clip["solo"]
+    part = audio + ".part.mp3"
+    tf._run(["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.2f}", "-t", f"{d:.2f}", "-i", audio, "-ac", "1", "-b:a", "64k", part], 60)
+    p = _ask([{"text": PASSAGE}, _b64(part, "audio/mp3")], key)
+    tf.logger.info(f"[montage] passage {t:.1f}+{d:.1f} : {p}")
+    return None if float(p.get("human", 10)) <= 3 and float(p.get("engine", 0)) >= 7 else "passage : voix ou moteur faible"
 
 
 def _four(clip):
@@ -142,61 +152,54 @@ def _box_at(clip, t):
     return clip["boxes"][i]
 
 
-def _windows(clip, lengths):
-    """Place chaque durée sur un passage fort, en commençant sur un coup d'accélérateur, sans réutiliser une image."""
-    env, used, res = clip["env"], [], []
-    for k in sorted(range(len(lengths)), key=lambda k: -lengths[k]):
-        d, best = lengths[k], None
-        for s in range(0, int((clip["dur"] - d - .1) * 10) + 1):
-            t = s / 10
-            if any(t < b and a < t + d for a, b in used + clip.get("voice", [])):
+def _solo(clip):
+    """Meilleur passage continu : moteur fort du début à la fin, voiture visible, personne qui parle. (début, durée, note)"""
+    env, best = clip["env"], None
+    loud = sorted(env)[int(len(env) * .8)]             # niveau « plein régime » du clip
+    for length in range(int(SOLO_MIN * 10), int(SOLO_MAX * 10) + 1, 5):
+        d = length / 10
+        for k in range(0, int((min(clip["dur"], len(env) / 10) - d) * 10) + 1):
+            t = k / 10
+            if any(t < b and a < t + d for a, b in clip.get("voice", [])):
                 continue
-            if not (_box_at(clip, t + .1) and _box_at(clip, t + d / 2)):
+            boxes = [_box_at(clip, t + x * STEP) for x in range(int(d / STEP) + 1)]
+            if not boxes[0] or sum(map(bool, boxes)) < .7 * len(boxes):
                 continue
-            seg = env[s:s + max(1, round(d * 10))]
-            if not seg:
-                continue
-            before = env[max(0, s - 3):s] or seg[:1]
-            attack = max(0, min(12, sum(seg[:3]) / len(seg[:3]) - sum(before) / len(before)))
-            score = sum(seg) / len(seg) + .5 * attack
-            if best is None or score > best[0]:
-                best = (score, t)
-        if best is None:
-            return None
-        used.append((best[1], best[1] + d))
-        res.append((best[1], d, best[0]))
-    return res
+            seg = env[k:k + length]
+            alive = sum(v > loud - 12 for v in seg) / length           # part du temps où le moteur s'entend bien
+            climb = max(sum(seg[i:i + 5]) / 5 for i in range(0, length - 5)) - sum(seg[:5]) / 5
+            score = sum(max(v, loud - 25) for v in seg) / length - loud + 10 * alive + .25 * max(0, min(12, climb)) + .5 * d
+            if alive >= .55 and (best is None or score > best[2]):
+                best = (t, d, score)
+    return best
 
 
-def _plan(a, b):
-    """Liste de plans (clip, début, durée, cadrage) ; repli sur moins de plans si un clip est court."""
-    clips = {"A": a, "B": b}
-    pattern = DUO if b else [("A", d, c) for _, d, c in DUO[:8]]
-    while len(pattern) >= 6:
-        placed = {}
-        for name in ("A", "B"):
-            ls = [d for c, d, _ in pattern if c == name]
-            if ls:
-                placed[name] = _windows(clips[name], ls)
-        if all(placed.values()):
-            for name in placed:
-                placed[name] = sorted(placed[name])
-            # le premier plan de la vidéo = le passage court le plus fort du clip A
-            first = max((w for w in placed["A"] if abs(w[1] - pattern[0][1]) < .25), key=lambda w: w[2], default=placed["A"][0])
-            placed["A"].remove(first)
-            placed["A"].insert(0, first)
-            # le long plan final reste à la fin
-            if b and pattern[-1][0] == "B":
-                placed["B"].sort(key=lambda w: (w[1] > 1.5, w[0]))
-            return [(c, *placed[c].pop(0)[:2], crop) for c, _, crop in pattern]
-        mid = len(pattern) // 2
-        pattern = pattern[:mid] + pattern[mid + 1:]
-    raise RuntimeError("pas assez de passages exploitables")
+def _shots(name, clip):
+    """Cadrages du passage : changement toutes les 1,6 à 2,6 s, posé sur un coup d'accélérateur. Le temps reste continu."""
+    start, d, _ = clip["solo"]
+    env, out, t, k = clip["env"], [], start, 0
+    end = start + d
+    while end - t > 3.2:
+        def attack(x):
+            i = int(round(x * 10))
+            a, b = env[i:i + 3], env[max(0, i - 3):i]
+            return sum(a) / len(a) - sum(b) / len(b) if a and b else 0
+        nxt = max((t + 1.6 + i / 10 for i in range(11) if end - (t + 1.6 + i / 10) >= 1.4), key=attack)
+        out.append((name, t, nxt - t, MODES[k % len(MODES)]))
+        t, k = nxt, k + 1
+    out.append((name, t, end - t, MODES[k % len(MODES)]))
+    return out
 
 
 def _crop(clip, t, d, mode):
     """Fenêtre 9:16 (x, y, l, h en pixels source) autour de la voiture."""
-    seen = [b for b in (_box_at(clip, t + .1), _box_at(clip, t + d / 2), _box_at(clip, t + d - .1)) if b]
+    at = [_box_at(clip, t + x * d / 4) for x in range(5)]
+    seen = [b for b in at if b]
+    if len(seen) < 4:                                  # voiture perdue un instant : plan large
+        mode = "wide"
+    if not seen:
+        i = int(round((t + d / 2) / STEP))
+        seen = [min(((abs(j - i), b) for j, b in enumerate(clip["boxes"]) if b), key=lambda v: v[0])[1]]
     if mode in ("wide", "mid"):                        # toute la trajectoire de la voiture pendant le plan
         y0, x0, y1, x1 = (min(b[0] for b in seen), min(b[1] for b in seen), max(b[2] for b in seen), max(b[3] for b in seen))
     else:
@@ -231,11 +234,11 @@ def render(plan, clips, hook, labels, tmp, out):
               # poussée lente : la fenêtre recadrée grossit de 6 % pendant le plan
               f"scale=w='2*trunc({W}*(1+0.06*t/{d:.2f})/2)':h='2*trunc({H}*(1+0.06*t/{d:.2f})/2)':eval=frame",
               f"crop={W}:{H}", "setsar=1", "eq=contrast=1.06:saturation=1.12"]
-        if i < 2:
-            vf += _text(hook, 330, 130, 940)
-        seen[name] = seen.get(name, 0) + 1
-        if labels.get(name) and seen[name] <= 2:
-            vf += _text(labels[name], 1420, 54, 940, 1)
+        if i == 0:
+            vf += [x + ":enable='lt(t,2)'" for x in _text(hook, 330, 130, 940)]
+        if labels.get(name) and name not in seen:
+            vf += [x + ":enable='lt(t,2.5)'" for x in _text(labels[name], 1420, 54, 940, 1)]
+        seen[name] = 1
         p = os.path.join(tmp, f"p{i}.mp4")
         tf._run(["ffmpeg", "-y", "-v", "error", "-threads", "1", "-ss", f"{start:.2f}", "-i", c["src"], "-an", "-vf", ",".join(vf + ["format=yuv420p"]),
                  "-frames:v", str(n), "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
@@ -245,18 +248,19 @@ def render(plan, clips, hook, labels, tmp, out):
     lst = os.path.join(tmp, "l.txt")
     with open(lst, "w") as f:
         f.writelines(f"file '{p.replace(chr(92), '/')}'\n" for p in parts)
-    # son : les mêmes passages, dans le même ordre, niveau égalisé entre les deux clips
+    # son : un seul morceau par voiture, jamais coupé ; volume fixe pour garder la montée en régime
     ins, fc, lab = [], [], ""
-    for i, (name, start, d, _) in enumerate(plan):
-        d = round(d * FPS) / FPS
-        e = clips[name]["env"]
-        seg = sorted(e)[int(len(e) * .5):]
-        gain = max(-8, min(12, -16 - sum(seg) / len(seg)))
+    for i, name in enumerate(dict.fromkeys(p[0] for p in plan)):
+        mine = [p for p in plan if p[0] == name]
+        start, d = mine[0][1], sum(round(p[2] * FPS) for p in mine) / FPS
+        e = clips[name]["env"][int(start * 10):int((start + d) * 10)]
+        top = sorted(e)[int(len(e) * .6):]
+        gain = max(-8, min(14, -12 - sum(top) / len(top)))
         ins += ["-ss", f"{start:.2f}", "-t", f"{d + .05:.3f}", "-vn", "-i", clips[name]["src"]]
-        fc.append(f"[{i}:a]aresample=44100,aformat=channel_layouts=stereo,volume={gain:.1f}dB,afade=t=in:d=0.02,"
-                  f"afade=t=out:st={d - .03:.3f}:d=0.03,apad,atrim=duration={d:.4f},asetpts=PTS-STARTPTS[a{i}]")
+        fc.append(f"[{i}:a]aresample=44100,aformat=channel_layouts=stereo,volume={gain:.1f}dB,afade=t=in:d=0.04,"
+                  f"afade=t=out:st={d - .12:.3f}:d=0.12,apad,atrim=duration={d:.4f},asetpts=PTS-STARTPTS[a{i}]")
         lab += f"[a{i}]"
-    fc.append(f"{lab}concat=n={len(plan)}:v=0:a=1,loudnorm=I=-14:TP=-1.5:LRA=11,aresample=44100[a]")
+    fc.append(f"{lab}concat=n={len(ins) // 7}:v=0:a=1,alimiter=limit=0.84:attack=5:release=80:level=false,aresample=44100[a]")
     snd = os.path.join(tmp, "s.m4a")
     tf._run(["ffmpeg", "-y", "-v", "error", *ins, "-filter_complex", ";".join(fc), "-map", "[a]", "-c:a", "aac", "-b:a", "192k", snd], 200)
     tf._run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst, "-i", snd, "-map", "0:v", "-map", "1:a",
@@ -300,11 +304,11 @@ def build(srcs, gemini_key, tmp, out):
     cars = [c if isinstance(c, dict) else {} for c in (m.get("cars") or [])][:2]
     sure = len(cars) == 2 and all(c.get("sure") is True and c.get("name") for c in cars)
     info = dict(zip(pick, cars)) if sure else {}
-    order = sorted(pick, key=lambda i: -sum(bool(b) for b in clips[i]["boxes"]))   # le clip A fournit plus de plans
+    order = sorted(pick, key=lambda i: -clips[i]["solo"][2])                       # le meilleur moteur ouvre la vidéo
     ab = {"A": clips[order[0]], "B": clips[order[1]]}
     labels = {n: " | ".join(x for x in (str(info[i]["name"]), str(info[i].get("engine") or "")) if x).upper()[:34]
               for n, i in zip("AB", order) if i in info}
-    plan = _plan(ab["A"], ab["B"])
+    plan = _shots("A", ab["A"]) + _shots("B", ab["B"])
     hook = re.sub(r"[\"'#*]", "", m["hook"]).strip().upper()[:32]
     if not hook.endswith("?") and re.match(r"(WHICH|WHO|WHAT)\b|.*\bOR\b", hook):
         hook += "?"
