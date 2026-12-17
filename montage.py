@@ -1,5 +1,6 @@
 """
-Duel de deux moteurs : chaque voiture joue un passage CONTINU de 5 à 8 s, son jamais coupé. Seule l'image change
+Duel de deux moteurs : chaque voiture joue un passage CONTINU qui contient toute la montée en régime
+(avant la montée -> fin du rugissement, 4 à 11 s), son jamais coupé. Seule l'image change
 de cadrage, en restant synchronisée. Titre bref, vrai son de chaque clip, ni musique ajoutée ni sous-titres.
 
 POST /montage { files: [{id, name}], gemini_key, key, source_key } (jusqu'à 8 candidats OneDrive)
@@ -23,7 +24,7 @@ import transform as tf
 W, H, FPS = 1080, 1920, 30
 MAX_SRC = 16.0                       # secondes regardées par clip
 STEP = 0.5                           # une image analysée toutes les 0,5 s
-SOLO_MIN, SOLO_MAX = 5.0, 8.0         # durée du passage moteur de chaque voiture
+SOLO_MIN, SOLO_MAX = 4.0, 11.0        # durée du passage moteur de chaque voiture
 MODES = ("wide", "left", "wide", "right", "mid")
 
 PICK = """You edit a car-culture short-video account. Below are {n} short clips (index, 4 frames, soundtrack).
@@ -45,6 +46,10 @@ HEAR = """Listen carefully to this short car video soundtrack. Return STRICT JSO
 PASSAGE = """Listen to this short passage, meant to showcase one car's engine. Return STRICT JSON, one object:
 {"human": 0-10 how noticeable human voices are (talking, shouting, cheering, whooping, laughing),
 "engine": 0-10 how loud, clear and enjoyable the engine/exhaust is}"""
+EVENTS = """Listen to this car clip soundtrack. List every distinct engine event in order. Return STRICT JSON:
+{"events": [{"start": s, "peak": s, "end": s, "what": "acceleration" | "rev" | "pass-by" | "idle" | "decel"}]}
+start = when the revs begin to climb, end = when the roar has completely finished (lift-off or faded away in the distance).
+Seconds with one decimal."""
 SEE = """These are 4 frames of ONE car clip. Return STRICT JSON, one single object for the whole clip:
 {"big_text": true if large text, a ranking or captions are burned into the picture (ignore plates, signs, badges, tiny watermarks)}"""
 MAX_FILES, ENOUGH = 8, 3               # clips examinés au plus ; on s'arrête dès que 3 conviennent
@@ -81,15 +86,19 @@ def _usable(clip, audio, key):
         return "texte"
     clip["boxes"] = _boxes(clip, key)
     clip["voice"] = [(a - .3, b + .3) for a, b in voice]
-    clip["solo"] = _solo(clip)
+    for _ in range(3):                                 # une écoute isolée se trompe parfois : on réessaie
+        ev = _ask([{"text": EVENTS}, _b64(audio, "audio/mp3")], key)
+        clip["solo"] = _solo(clip, (ev.get("events") if isinstance(ev, dict) else ev) or [])
+        if clip["solo"]:
+            break
     if not clip["solo"]:
-        return "pas de long passage moteur avec la voiture visible"
+        return "pas d'accélération entière avec la voiture visible"
     t, d, _ = clip["solo"]
     part = audio + ".part.mp3"
     tf._run(["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.2f}", "-t", f"{d:.2f}", "-i", audio, "-ac", "1", "-b:a", "64k", part], 60)
     p = _ask([{"text": PASSAGE}, _b64(part, "audio/mp3")], key)
     tf.logger.info(f"[montage] passage {t:.1f}+{d:.1f} : {p}")
-    return None if float(p.get("human", 10)) <= 3 and float(p.get("engine", 0)) >= 7 else "passage : voix ou moteur faible"
+    return None if float(p.get("human", 10)) <= 5 and float(p.get("engine", 0)) >= 7 else "passage : voix ou moteur faible"
 
 
 def _four(clip):
@@ -152,25 +161,43 @@ def _box_at(clip, t):
     return clip["boxes"][i]
 
 
-def _solo(clip):
-    """Meilleur passage continu : moteur fort du début à la fin, voiture visible, personne qui parle. (début, durée, note)"""
+def _solo(clip, events):
+    """Passage continu couvrant des accélérations ENTIÈRES : un peu avant la montée, jusqu'à la fin du rugissement. (début, durée, note)"""
     env, best = clip["env"], None
-    loud = sorted(env)[int(len(env) * .8)]             # niveau « plein régime » du clip
-    for length in range(int(SOLO_MIN * 10), int(SOLO_MAX * 10) + 1, 5):
-        d = length / 10
-        for k in range(0, int((min(clip["dur"], len(env) / 10) - d) * 10) + 1):
-            t = k / 10
-            if any(t < b and a < t + d for a, b in clip.get("voice", [])):
+    stop = min(clip["dur"], len(env) / 10) - .1
+    level = lambda t: sum(env[max(0, int(t * 10) - 3):int(t * 10) + 3] or [-60]) / len(env[max(0, int(t * 10) - 3):int(t * 10) + 3] or [-60])
+    ev = []
+    for e in events:
+        try:
+            a, p, b = float(e["start"]), float(e["peak"]), float(e["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if e.get("what") in ("acceleration", "rev", "pass-by") and 0 <= a <= p <= b and a < stop:
+            ev.append((a, min(p, stop), min(b, stop)))
+    if not ev:
+        return None
+    top = max(level(p) for _, p, _ in ev)
+    for i in range(len(ev)):
+        for j in range(i, len(ev)):
+            a, b = max(0, ev[i][0] - .6), ev[j][2]
+            while b < stop and level(b) > top - 13 and (j + 1 == len(ev) or b < ev[j + 1][0]):   # ça rugit encore : on continue
+                b = min(stop, b + .1)
+            if b - a > SOLO_MAX:
+                if j > i:
+                    continue
+                a = b - SOLO_MAX                       # trop long : on raccourcit l'attente, jamais la fin
+            d = b - a
+            peak = max((level(p), p) for _, p, _ in ev[i:j + 1])[1]
+            if d < SOLO_MIN or a > peak - .8 or level(peak) < top - 4:
                 continue
-            boxes = [_box_at(clip, t + x * STEP) for x in range(int(d / STEP) + 1)]
-            if not boxes[0] or sum(map(bool, boxes)) < .7 * len(boxes):
+            climb = [_box_at(clip, a + x * STEP) for x in range(int((peak - a) / STEP) + 1)]
+            seen = [_box_at(clip, a + x * STEP) for x in range(int(d / STEP) + 1)]
+            if sum(map(bool, climb)) < .5 * len(climb) or sum(map(bool, seen)) < .4 * len(seen):
                 continue
-            seg = env[k:k + length]
-            alive = sum(v > loud - 12 for v in seg) / length           # part du temps où le moteur s'entend bien
-            climb = max(sum(seg[i:i + 5]) / 5 for i in range(0, length - 5)) - sum(seg[:5]) / 5
-            score = sum(max(v, loud - 25) for v in seg) / length - loud + 10 * alive + .25 * max(0, min(12, climb)) + .5 * d
-            if alive >= .55 and (best is None or score > best[2]):
-                best = (t, d, score)
+            seg = env[int(a * 10):int(b * 10)]
+            score = sum(max(v, top - 25) for v in seg) / len(seg) - top + .4 * d - 10 * (1 - sum(map(bool, climb)) / len(climb))
+            if best is None or score > best[2]:
+                best = (round(a, 2), round(d, 2), score)
     return best
 
 
@@ -210,6 +237,8 @@ def _crop(clip, t, d, mode):
     zmax = max(1.0, min(2.2, full / 490))              # on n'agrandit pas au point de flouter
     width = {"wide": car * 1.35, "mid": car * 1.1}.get(mode, car * .72)
     width = min(full, max(full / zmax, width))
+    if len(seen) < 3:                                  # voiture trop peu repérée : on garde toute l'image
+        width = full
     cx = {"left": x0 * w + width * .42, "right": x1 * w - width * .42}.get(mode, (x0 + x1) / 2 * w)
     cy = (y0 + y1) / 2 * h
     ch = width * 16 / 9
@@ -241,7 +270,7 @@ def render(plan, clips, hook, labels, tmp, out):
         seen[name] = 1
         p = os.path.join(tmp, f"p{i}.mp4")
         tf._run(["ffmpeg", "-y", "-v", "error", "-threads", "1", "-ss", f"{start:.2f}", "-i", c["src"], "-an", "-vf", ",".join(vf + ["format=yuv420p"]),
-                 "-frames:v", str(n), "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                 "-frames:v", str(n), "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
                  "-x264-params", "ref=1:bframes=0:rc-lookahead=10", "-filter_threads", "1", "-threads", "2", "-video_track_timescale", "15360", p], 300)
         parts.append(p)
         t += n / FPS
@@ -258,7 +287,7 @@ def render(plan, clips, hook, labels, tmp, out):
         gain = max(-8, min(14, -12 - sum(top) / len(top)))
         ins += ["-ss", f"{start:.2f}", "-t", f"{d + .05:.3f}", "-vn", "-i", clips[name]["src"]]
         fc.append(f"[{i}:a]aresample=44100,aformat=channel_layouts=stereo,volume={gain:.1f}dB,afade=t=in:d=0.04,"
-                  f"afade=t=out:st={d - .12:.3f}:d=0.12,apad,atrim=duration={d:.4f},asetpts=PTS-STARTPTS[a{i}]")
+                  f"afade=t=out:st={d - .3:.3f}:d=0.3,apad,atrim=duration={d:.4f},asetpts=PTS-STARTPTS[a{i}]")
         lab += f"[a{i}]"
     fc.append(f"{lab}concat=n={len(ins) // 7}:v=0:a=1,alimiter=limit=0.84:attack=5:release=80:level=false,aresample=44100[a]")
     snd = os.path.join(tmp, "s.m4a")
