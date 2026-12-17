@@ -15,6 +15,7 @@ import math
 import os
 import re
 import tempfile
+import threading
 import subprocess
 
 import requests as http_requests
@@ -26,6 +27,8 @@ MAX_SRC = 16.0                       # secondes regardées par clip
 STEP = 0.5                           # une image analysée toutes les 0,5 s
 SOLO_MIN, SOLO_MAX = 4.0, 11.0        # durée du passage moteur de chaque voiture
 MODES = ("wide", "left", "wide", "right", "mid")
+# Formats du soir (le son reste continu dans tous) : nombre de voitures, clips à réunir
+FORMATS = {"duel": (2, 3), "solo": (1, 2), "details": (1, 3), "trio": (3, 4)}
 
 PICK = """You edit a car-culture short-video account. Below are {n} short clips (index, 4 frames, soundtrack).
 Pick the TWO best clips for a fast "engine vs engine" edit that uses only their real sound.
@@ -40,6 +43,24 @@ Return STRICT JSON:
 "sure" is true only if badge, shape or well-known design make model AND engine certain. If not sure for both cars, the hook,
 caption and title must not name any model or engine. Never invent facts."""
 
+STYLE = {
+    "solo": """ONE car, one long immersive take of a full acceleration. Pick the clip with the most impressive, cinematic pull.
+"hook": 2-4 words that make people turn the sound on and wait, uppercase (examples: SOUND ON / WAIT FOR IT / THAT V10 THOUGH).
+"caption": line 1 about this car or its sound, then ONE question, then 5 hashtags; max 220 characters""",
+    "details": """ONE car shown in fast detail cuts (lights, wheels, rear, stance) before it pulls away. Pick the best looking, sharpest car.
+"hook": empty string "" (this format has no headline).
+"caption": line 1 presenting the car and what stands out in its look, then ONE question, then 5 hashtags; max 220 characters""",
+    "trio": """THREE different cars, one after the other, viewers vote for 1, 2 or 3. Pick the three most different sounds.
+"hook": 2-4 words inviting to vote, uppercase (examples: 1, 2 OR 3? / RANK THESE / PICK YOUR SOUND).
+"caption": line 1 asking to vote 1, 2 or 3 by sound, then one short line, then 5 hashtags; max 220 characters"""}
+PICK_STYLE = """You edit a car-culture short-video account that uses only real engine sound. Below are {n} short clips (index, 4 frames, soundtrack).
+Tonight's format: {style}.
+Return STRICT JSON:
+{{"usable": [indexes of clips with a clear engine, no music, no dominant talking, one main car visible], "pick": [exactly {k} index(es), best first],
+"cars": [{{"name": "MAKE MODEL", "engine": "V12|V8|V10|I6|... or empty", "sure": true/false}} for each pick, same order],
+"hook": "...", "caption": "...", "title": "3-5 words title case"}}
+"sure" is true only if badge, shape or well-known design make model AND engine certain. If not sure, the hook, caption and
+title must not name any model or engine. Never invent facts or figures. No emoji in the hook."""
 HEAR = """Listen carefully to this short car video soundtrack. Return STRICT JSON, one object:
 {"voice_at": [[start, end], ...] seconds where someone clearly talks, shouts or sings near the microphone (ignore faint bystanders; [] if none),
 "engine": 0-10 how loud and clear a real engine/exhaust is, "music": 0-10 how present music is}"""
@@ -218,6 +239,24 @@ def _shots(name, clip):
     return out
 
 
+def _details(name, clip):
+    """Coupes rapides sur les détails de LA voiture, puis l'accélération en image réelle. Le son, lui, est continu : celui du passage."""
+    start, d, _ = clip["solo"]
+    end, env = start + d, clip["env"]
+    peak = max(range(int(start * 10), max(int(start * 10) + 1, int(end * 10))), key=lambda i: env[i] if i < len(env) else -90) / 10
+    cut = min(end - 2.0, max(start + 2.4, min(peak - .4, start + 5)))      # fin des coupes : juste avant le plein régime
+    good = [x * STEP for x, b in enumerate(clip["boxes"]) if b and x * STEP + .7 < clip["dur"]]
+    if len(good) < 4:
+        return _shots(name, clip)
+    n = max(3, round((cut - start) / .62))
+    each, out = (cut - start) / n, []
+    for k in range(n):                                                      # instants répartis, cadrage différent à chaque coupe
+        t = good[(k * max(1, len(good) // 4) + k // 4) % len(good)] + .2 * (k // 4)
+        out.append((name, min(t, clip["dur"] - each - .1), each, ("close-left", "wide", "close-right", "left", "wide", "right")[k % 6]))
+    rest = {**clip, "solo": (cut, end - cut, 0)}
+    return out + _shots(name, rest)
+
+
 def _crop(clip, t, d, mode):
     """Fenêtre 9:16 (x, y, l, h en pixels source) autour de la voiture."""
     at = [_box_at(clip, t + x * d / 4) for x in range(5)]
@@ -235,11 +274,11 @@ def _crop(clip, t, d, mode):
     full = min(w, h * 9 / 16)                          # largeur 9:16 maximale
     car = (x1 - x0) * w
     zmax = max(1.0, min(2.2, full / 490))              # on n'agrandit pas au point de flouter
-    width = {"wide": car * 1.35, "mid": car * 1.1}.get(mode, car * .72)
+    width = {"wide": car * 1.35, "mid": car * 1.1, "close-left": car * .48, "close-right": car * .48}.get(mode, car * .72)
     width = min(full, max(full / zmax, width))
     if len(seen) < 3:                                  # voiture trop peu repérée : on garde toute l'image
         width = full
-    cx = {"left": x0 * w + width * .42, "right": x1 * w - width * .42}.get(mode, (x0 + x1) / 2 * w)
+    cx = {"left": x0 * w + width * .42, "right": x1 * w - width * .42}.get(mode.replace("close-", ""), (x0 + x1) / 2 * w)
     cy = (y0 + y1) / 2 * h
     ch = width * 16 / 9
     x = min(max(0, cx - width / 2), w - width)
@@ -254,7 +293,7 @@ def _text(text, y, size, width, lines=2):
             f"x=(w-text_w)/2:y={y + i * (fs + 18)}" for i, l in enumerate(ls)]
 
 
-def render(plan, clips, hook, labels, tmp, out):
+def render(plan, clips, hook, labels, tmp, out, keep_labels=False):
     parts, t, seen = [], 0.0, {}
     for i, (name, start, d, mode) in enumerate(plan):
         c, n = clips[name], round(d * FPS)
@@ -263,11 +302,13 @@ def render(plan, clips, hook, labels, tmp, out):
               # poussée lente : la fenêtre recadrée grossit de 6 % pendant le plan
               f"scale=w='2*trunc({W}*(1+0.06*t/{d:.2f})/2)':h='2*trunc({H}*(1+0.06*t/{d:.2f})/2)':eval=frame",
               f"crop={W}:{H}", "setsar=1", "eq=contrast=1.06:saturation=1.12"]
-        if i == 0:
+        if i == 0 and hook:
             vf += [x + ":enable='lt(t,2)'" for x in _text(hook, 330, 130, 940)]
-        if labels.get(name) and name not in seen:
-            vf += [x + ":enable='lt(t,2.5)'" for x in _text(labels[name], 1420, 54, 940, 1)]
-        seen[name] = 1
+        if labels.get(name) and keep_labels:
+            vf += _text(labels[name], 1420, 60, 940, 1)
+        elif labels.get(name) and seen.get(name, 0) < 2.4:      # nom de la voiture : les 2,5 premières secondes
+            vf += [x + f":enable='lt(t,{2.5 - seen.get(name, 0):.2f})'" for x in _text(labels[name], 1420, 54, 940, 1)]
+        seen[name] = seen.get(name, 0) + d
         p = os.path.join(tmp, f"p{i}.mp4")
         tf._run(["ffmpeg", "-y", "-v", "error", "-threads", "1", "-ss", f"{start:.2f}", "-i", c["src"], "-an", "-vf", ",".join(vf + ["format=yuv420p"]),
                  "-frames:v", str(n), "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
@@ -281,7 +322,7 @@ def render(plan, clips, hook, labels, tmp, out):
     ins, fc, lab = [], [], ""
     for i, name in enumerate(dict.fromkeys(p[0] for p in plan)):
         mine = [p for p in plan if p[0] == name]
-        start, d = mine[0][1], sum(round(p[2] * FPS) for p in mine) / FPS
+        start, d = clips[name]["solo"][0], sum(round(p[2] * FPS) for p in mine) / FPS
         e = clips[name]["env"][int(start * 10):int((start + d) * 10)]
         top = sorted(e)[int(len(e) * .6):]
         gain = max(-8, min(14, -12 - sum(top) / len(top)))
@@ -297,11 +338,12 @@ def render(plan, clips, hook, labels, tmp, out):
     return t
 
 
-def build(srcs, gemini_key, tmp, out):
+def build(srcs, gemini_key, tmp, out, fmt="duel"):
     """srcs : chemins locaux, ou fonctions qui téléchargent et rendent le chemin. Retourne les métadonnées ; pick = index des clips utilisés."""
     clips, parts = {}, []
+    cars_n, enough = FORMATS[fmt]
     for i, s in enumerate(srcs[:MAX_FILES]):
-        if len(clips) >= ENOUGH:
+        if len(clips) >= enough:
             break
         try:
             s = s() if callable(s) else s
@@ -320,29 +362,50 @@ def build(srcs, gemini_key, tmp, out):
         c["src"] = s
         clips[i] = c
         parts += [{"text": f"CLIP {i}"}] + [_b64(f, "image/jpeg") for f in _four(c)] + [_b64(audio, "audio/mp3")]
-    if len(clips) < 2:
-        raise RuntimeError("moins de deux clips avec un vrai son moteur")
-    m = _ask([{"text": PICK.format(n=len(clips))}] + parts, gemini_key)
+    if fmt != "solo" and 0 < len(clips) < cars_n:      # pas assez de voitures ce soir : format plus simple
+        fmt = "duel" if len(clips) >= 2 else "solo"
+        cars_n = FORMATS[fmt][0]
+    if len(clips) < cars_n:
+        raise RuntimeError(f"{fmt} : {len(clips)} clip(s) valable(s) sur {cars_n}")
+    long = [i for i in clips if clips[i]["solo"][1] >= 7]
+    if fmt == "solo" and long and len(long) < len(clips):            # une voiture seule : il faut un long passage
+        keep, parts2 = long, []
+        for q in range(0, len(parts), len(parts) // len(clips)):
+            if list(clips)[q // (len(parts) // len(clips))] in keep:
+                parts2 += parts[q:q + len(parts) // len(clips)]
+        clips, parts = {i: clips[i] for i in keep}, parts2
+    ask = PICK.format(n=len(clips)) if fmt == "duel" else PICK_STYLE.format(n=len(clips), k=cars_n, style=STYLE[fmt])
+    m = _ask([{"text": ask}] + parts, gemini_key)
     usable = [i for i in m.get("usable", []) if i in clips]
-    pick = [i for i in dict.fromkeys(m.get("pick", [])) if i in usable][:2]
-    if len(pick) < 2:
-        raise RuntimeError("moins de deux clips avec un vrai son moteur")
+    pick = [i for i in dict.fromkeys(m.get("pick", [])) if i in usable][:cars_n]
+    if len(pick) < cars_n:
+        raise RuntimeError(f"{fmt} : choix incomplet")
     for k in ("hook", "caption", "title"):
-        if not isinstance(m.get(k), str) or not m[k].strip():
+        if not isinstance(m.get(k), str) or not (m[k].strip() or (k == "hook" and fmt == "details")):
             raise RuntimeError(f"Gemini: {k} manquant")
-    cars = [c if isinstance(c, dict) else {} for c in (m.get("cars") or [])][:2]
-    sure = len(cars) == 2 and all(c.get("sure") is True and c.get("name") for c in cars)
+    cars = [c if isinstance(c, dict) else {} for c in (m.get("cars") or [])][:cars_n]
+    sure = len(cars) == cars_n and all(c.get("sure") is True and c.get("name") for c in cars)
     info = dict(zip(pick, cars)) if sure else {}
     order = sorted(pick, key=lambda i: -clips[i]["solo"][2])                       # le meilleur moteur ouvre la vidéo
-    ab = {"A": clips[order[0]], "B": clips[order[1]]}
+    if fmt == "trio":
+        order = order[1:] + order[:1]                  # le meilleur son en dernier : on reste jusqu'au bout
+    ab = dict(zip("ABC", (clips[i] for i in order)))
     labels = {n: " | ".join(x for x in (str(info[i]["name"]), str(info[i].get("engine") or "")) if x).upper()[:34]
-              for n, i in zip("AB", order) if i in info}
-    plan = _shots("A", ab["A"]) + _shots("B", ab["B"])
+              for n, i in zip("ABC", order) if i in info}
+    if fmt == "trio":
+        labels = {n: f"{k + 1}" + (f" | {labels[n]}" if n in labels else "") for k, n in enumerate(ab)}
+    if fmt == "details":
+        plan = _details("A", ab["A"])
+    elif fmt == "solo":                                # plans longs : un seul changement de cadrage au plus
+        t, d, _ = ab["A"]["solo"]
+        plan = [("A", t, d, "wide")]
+    else:
+        plan = [p for n in ab for p in _shots(n, ab[n])]
     hook = re.sub(r"[\"'#*]", "", m["hook"]).strip().upper()[:32]
     if not hook.endswith("?") and re.match(r"(WHICH|WHO|WHAT)\b|.*\bOR\b", hook):
         hook += "?"
-    dur = render(plan, ab, hook, labels, tmp, out)
-    return {"pick": order, "hook": hook, "caption": m["caption"].strip()[:300], "title": m["title"].strip()[:60],
+    dur = render(plan, ab, hook, labels, tmp, out, fmt == "trio")
+    return {"format": fmt, "pick": order, "hook": hook, "caption": m["caption"].strip()[:300], "title": m["title"].strip()[:60],
             "labels": labels, "duration": round(dur, 1), "shots": len(plan), "plan": [(n, round(s, 1), d, c) for n, s, d, c in plan]}
 
 
@@ -354,15 +417,35 @@ def _put(path, key, url, secret):
     return r.json()["url"]
 
 
+_ONE = threading.Lock()
+
+
 def qualify(video_url, gemini_key):
     """Le clip convient-il à un duel ? Mêmes contrôles que le montage du soir -> { ok, why }."""
+    if not _ONE.acquire(blocking=False):               # serveur à 512 Mo : un seul contrôle à la fois
+        return {"ok": False, "why": "occupé"}
+    try:
+        return _qualify(video_url, gemini_key)
+    finally:
+        _ONE.release()
+
+
+def _qualify(video_url, gemini_key):
     with tempfile.TemporaryDirectory() as tmp:
         src = os.path.join(tmp, "src.mp4")
         with http_requests.get(video_url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}, stream=True, timeout=90) as r:
             r.raise_for_status()
+            size = 0
             with open(src, "wb") as o:
                 for chunk in r.iter_content(65536):
+                    size += len(chunk)
+                    if size > 60e6:
+                        return {"ok": False, "why": "trop lourd"}
                     o.write(chunk)
+        dims = sorted(int(x) for x in re.findall(r"\d+", tf._run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                                                  "stream=width,height", "-of", "csv=p=0", src], 30).stdout)[:2])
+        if len(dims) < 2 or dims[0] < 600 or dims[1] > 2000:   # avant tout décodage
+            return {"ok": False, "why": f"définition {dims}"}
         audio = tf._audio(src, tmp)
         if not audio:
             return {"ok": False, "why": "muet"}
@@ -371,7 +454,7 @@ def qualify(video_url, gemini_key):
         return {"ok": not why, "why": why or "", "passage": list(clip.get("solo") or [])[:2]}
 
 
-def montage(files, gemini_key, key, source_key, token, upload_url, upload_secret):
+def montage(files, gemini_key, key, source_key, token, upload_url, upload_secret, fmt="duel"):
     with tempfile.TemporaryDirectory() as tmp:
         def fetch(i, f):
             def go():
@@ -385,7 +468,7 @@ def montage(files, gemini_key, key, source_key, token, upload_url, upload_secret
                 return p
             return go
         out = os.path.join(tmp, "out.mp4")
-        m = build([fetch(i, f) for i, f in enumerate(files)], gemini_key, tmp, out)
+        m = build([fetch(i, f) for i, f in enumerate(files)], gemini_key, tmp, out, fmt)
         pick = m.pop("pick")
         m["source_url"] = _put(os.path.join(tmp, f"src{pick[0]}.mp4"), source_key, upload_url, upload_secret)   # clip sans texte, pour la couverture
         m["url"] = _put(out, key, upload_url, upload_secret)

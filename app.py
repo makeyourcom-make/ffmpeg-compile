@@ -715,7 +715,7 @@ def story_video():
 def montage_clips():
     """
     POST /montage — duel de deux clips, plans courts calés sur le moteur, vrai son, presque pas de texte.
-    JSON: { files: [{id, name}] (OneDrive, 2 à 8), gemini_key, key, source_key }.
+    JSON: { files: [{id, name}] (OneDrive, 8 au plus), gemini_key, key, source_key, format? (duel | solo | details | trio) }.
     Retourne { url, source_url, used_ids, hook, caption, title, duration, shots, ... }.
     """
     import montage as mo
@@ -723,13 +723,14 @@ def montage_clips():
     for k in ("files", "gemini_key", "key", "source_key"):
         if not data.get(k):
             return jsonify({"error": f"Missing '{k}'"}), 400
-    if len(data["files"]) < 2:
-        return jsonify({"error": "Il faut au moins deux clips"}), 400
+    fmt = data.get("format") or "duel"
+    if fmt not in mo.FORMATS:
+        return jsonify({"error": "Format inconnu"}), 400
     if not WORKER_UPLOAD_SECRET:
         return jsonify({"error": "Server misconfigured: WORKER_UPLOAD_SECRET not set"}), 500
     try:
         result = mo.montage(data["files"], data["gemini_key"], data["key"], data["source_key"],
-                            _get_onedrive_token(), WORKER_UPLOAD_URL, WORKER_UPLOAD_SECRET)
+                            _get_onedrive_token(), WORKER_UPLOAD_URL, WORKER_UPLOAD_SECRET, fmt)
         logger.info(f"[montage] {data['key']} ok — {result.get('hook')} / {result.get('used')}")
         return jsonify(result)
     except Exception as e:
